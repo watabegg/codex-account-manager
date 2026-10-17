@@ -8,11 +8,13 @@ import base64
 import json
 import os
 import re
+import select
 import shlex
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,6 +41,16 @@ class ConfigError(RuntimeError):
     pass
 
 
+class PluginSyncError(RuntimeError):
+    """A safe-to-report app-server protocol error without server supplied text."""
+
+    def __init__(self, method: str, reason: str, *, recoverable: bool = False):
+        super().__init__(reason)
+        self.method = method
+        self.reason = reason
+        self.recoverable = recoverable
+
+
 @dataclass(frozen=True)
 class Account:
     name: str
@@ -55,6 +67,7 @@ class Config:
     shared_home: Path
     accounts: dict[str, Account]
     paths: dict[Path, str]
+    exact_paths: dict[Path, str]
 
 
 def expand_path(value: str) -> Path:
@@ -106,6 +119,17 @@ def load_config() -> Config:
             raise ConfigError(f"paths.{path_value} のアカウントが未定義です: {account_name}")
         paths[expand_path(path_value)] = account_name
 
+    exact_path_rows = raw.get("exact_paths", {})
+    if not isinstance(exact_path_rows, dict):
+        raise ConfigError("[exact_paths] はパス = アカウント名の形式にしてください")
+    exact_paths: dict[Path, str] = {}
+    for path_value, account_name in exact_path_rows.items():
+        if account_name not in accounts:
+            raise ConfigError(
+                f"exact_paths.{path_value} のアカウントが未定義です: {account_name}"
+            )
+        exact_paths[expand_path(path_value)] = account_name
+
     binary_value = os.environ.get("CODEX_ACCOUNT_REAL_CODEX", raw.get("codex_binary"))
     if not isinstance(binary_value, str):
         raise ConfigError("codex_binary を指定してください")
@@ -122,6 +146,7 @@ def load_config() -> Config:
         shared_home=expand_path(shared_value),
         accounts=accounts,
         paths=paths,
+        exact_paths=exact_paths,
     )
 
 
@@ -259,6 +284,10 @@ def select_account(
             return config.accounts[requested], None
         except KeyError as exc:
             raise ConfigError(f"未定義のアカウントです: {requested}") from exc
+
+    exact_account = config.exact_paths.get(path)
+    if exact_account:
+        return config.accounts[exact_account], path
 
     matches = [root for root in config.paths if is_within(path, root)]
     if matches:
@@ -480,6 +509,408 @@ def account_env(account: Account) -> dict[str, str]:
     return env
 
 
+APP_SERVER_RPC_TIMEOUT_SECONDS = 30.0
+APP_SERVER_MAX_LINE_BYTES = 8 * 1024 * 1024
+PLUGIN_INSTALLED_METHOD = "plugin/installed"
+PLUGIN_INSTALL_METHOD = "plugin/install"
+PluginIdentity = tuple[str, str]
+
+
+class AppServerClient:
+    """Small bounded JSON-RPC client for Codex app-server's newline transport."""
+
+    def __init__(self, config: Config, account: Account):
+        self.config = config
+        self.account = account
+        self.process: subprocess.Popen[bytes] | None = None
+        self.stdout_fd: int | None = None
+        self.stdin_fd: int | None = None
+        self.buffer = bytearray()
+        self.next_id = 1
+
+    def __enter__(self) -> AppServerClient:
+        try:
+            argv = codex_argv(self.config, ["app-server"])
+            self.process = subprocess.Popen(
+                argv,
+                env=account_env(self.account),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            if self.process.stdin is None or self.process.stdout is None:
+                raise PluginSyncError("initialize", "could not open app-server pipes")
+            self.stdin_fd = self.process.stdin.fileno()
+            self.stdout_fd = self.process.stdout.fileno()
+            os.set_blocking(self.stdin_fd, False)
+            os.set_blocking(self.stdout_fd, False)
+            self.request(
+                "initialize",
+                {
+                    "clientInfo": {
+                        "name": "codex-account",
+                        "title": "codex-account",
+                        "version": "1",
+                    },
+                    "capabilities": {"experimentalApi": True},
+                },
+            )
+            self.notify("initialized", {})
+            return self
+        except ConfigError:
+            self.close()
+            raise
+        except PluginSyncError:
+            self.close()
+            raise
+        except (OSError, subprocess.SubprocessError):
+            self.close()
+            raise PluginSyncError("initialize", "could not start app-server") from None
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        process = self.process
+        if process is None:
+            return
+        self.process = None
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    process.wait()
+                except ChildProcessError:
+                    pass
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+        self.stdin_fd = None
+        self.stdout_fd = None
+
+    def _send(self, message: dict[str, Any], method: str) -> None:
+        if self.process is None or self.stdin_fd is None:
+            raise PluginSyncError(method, "app-server is not running")
+        payload = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
+        deadline = time.monotonic() + APP_SERVER_RPC_TIMEOUT_SECONDS
+        remaining = memoryview(payload)
+        while remaining:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise PluginSyncError(method, "request timed out")
+            try:
+                _, writable, _ = select.select([], [self.stdin_fd], [], timeout)
+            except (OSError, ValueError):
+                raise PluginSyncError(method, "app-server input failed") from None
+            if not writable:
+                raise PluginSyncError(method, "request timed out")
+            try:
+                written = os.write(self.stdin_fd, remaining)
+            except (BrokenPipeError, OSError):
+                raise PluginSyncError(method, "app-server input closed") from None
+            if written <= 0:
+                raise PluginSyncError(method, "app-server input closed")
+            remaining = remaining[written:]
+
+    def _read_message(self, method: str, deadline: float) -> dict[str, Any]:
+        if self.process is None or self.stdout_fd is None:
+            raise PluginSyncError(method, "app-server is not running")
+        while True:
+            newline = self.buffer.find(b"\n")
+            if newline >= 0:
+                if newline > APP_SERVER_MAX_LINE_BYTES:
+                    raise PluginSyncError(method, "app-server response is too large")
+                line = bytes(self.buffer[:newline]).rstrip(b"\r")
+                del self.buffer[: newline + 1]
+                try:
+                    message = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    raise PluginSyncError(method, "invalid app-server response") from None
+                if not isinstance(message, dict):
+                    raise PluginSyncError(method, "invalid app-server response")
+                return message
+            if len(self.buffer) > APP_SERVER_MAX_LINE_BYTES:
+                raise PluginSyncError(method, "app-server response is too large")
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise PluginSyncError(method, "request timed out")
+            try:
+                readable, _, _ = select.select([self.stdout_fd], [], [], timeout)
+            except (OSError, ValueError):
+                raise PluginSyncError(method, "app-server output failed") from None
+            if not readable:
+                raise PluginSyncError(method, "request timed out")
+            try:
+                chunk = os.read(self.stdout_fd, 65536)
+            except OSError:
+                raise PluginSyncError(method, "app-server output failed") from None
+            if not chunk:
+                raise PluginSyncError(method, "app-server closed its output")
+            self.buffer.extend(chunk)
+
+    def notify(self, method: str, params: dict[str, Any]) -> None:
+        self._send({"jsonrpc": "2.0", "method": method, "params": params}, method)
+
+    def request(self, method: str, params: dict[str, Any]) -> Any:
+        request_id = self.next_id
+        self.next_id += 1
+        self._send(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": params,
+            },
+            method,
+        )
+        deadline = time.monotonic() + APP_SERVER_RPC_TIMEOUT_SECONDS
+        while True:
+            message = self._read_message(method, deadline)
+            if isinstance(message.get("method"), str):
+                if "id" in message:
+                    # Answer unexpected server requests so app-server cannot hang waiting.
+                    self._send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "error": {
+                                "code": -32601,
+                                "message": "Unsupported server request",
+                            },
+                        },
+                        method,
+                    )
+                    raise PluginSyncError(method, "unexpected app-server request")
+                # Notifications are unrelated to the requested result.
+                continue
+            if message.get("id") != request_id:
+                raise PluginSyncError(method, "unexpected app-server response")
+            error = message.get("error")
+            if error is not None:
+                code = error.get("code") if isinstance(error, dict) else None
+                detail = f"JSON-RPC error {code}" if isinstance(code, int) else "JSON-RPC error"
+                error_message = error.get("message") if isinstance(error, dict) else None
+                if isinstance(error_message, str):
+                    status = re.search(r"\bstatus\s+(\d{3})\b", error_message, re.IGNORECASE)
+                    if status is None:
+                        status = re.search(
+                            r"\b(\d{3})\s+Plugin not found\b",
+                            error_message,
+                            re.IGNORECASE,
+                        )
+                    if status is not None:
+                        detail += f" (HTTP {status.group(1)})"
+                raise PluginSyncError(method, detail, recoverable=True)
+            if "result" not in message:
+                raise PluginSyncError(method, "missing app-server result")
+            return message["result"]
+
+
+def installed_remote_plugin_ids(
+    result: object,
+    method: str = PLUGIN_INSTALLED_METHOD,
+) -> dict[PluginIdentity, str]:
+    if not isinstance(result, dict):
+        raise PluginSyncError(method, "invalid plugin list response")
+    marketplaces = result.get("marketplaces")
+    load_errors = result.get("marketplaceLoadErrors")
+    if not isinstance(marketplaces, list) or not isinstance(load_errors, list):
+        raise PluginSyncError(method, "invalid plugin list response")
+    if load_errors:
+        raise PluginSyncError(method, f"marketplace load errors ({len(load_errors)})")
+
+    installed: dict[PluginIdentity, str] = {}
+    for marketplace in marketplaces:
+        if not isinstance(marketplace, dict):
+            raise PluginSyncError(method, "invalid plugin list response")
+        marketplace_name = marketplace.get("name")
+        plugins = marketplace.get("plugins")
+        if not isinstance(marketplace_name, str) or not isinstance(plugins, list):
+            raise PluginSyncError(method, "invalid plugin list response")
+        for plugin in plugins:
+            if not isinstance(plugin, dict):
+                raise PluginSyncError(method, "invalid plugin list response")
+            plugin_name = plugin.get("name")
+            source = plugin.get("source")
+            installed_flag = plugin.get("installed")
+            if (
+                not isinstance(plugin_name, str)
+                or not isinstance(source, dict)
+                or not isinstance(source.get("type"), str)
+                or not isinstance(installed_flag, bool)
+            ):
+                raise PluginSyncError(method, "invalid plugin list response")
+            if installed_flag and source["type"] == "remote":
+                remote_plugin_id = plugin.get("remotePluginId")
+                if not isinstance(remote_plugin_id, str) or not remote_plugin_id:
+                    raise PluginSyncError(method, "installed remote plugin has no remote ID")
+                identity = (marketplace_name, plugin_name)
+                previous_id = installed.get(identity)
+                if previous_id is not None and previous_id != remote_plugin_id:
+                    raise PluginSyncError(method, "conflicting remote IDs for installed plugin")
+                installed[identity] = remote_plugin_id
+    return installed
+
+
+def installed_remote_plugins(
+    result: object,
+    method: str = PLUGIN_INSTALLED_METHOD,
+) -> set[PluginIdentity]:
+    return set(installed_remote_plugin_ids(result, method))
+
+
+def plan_plugin_sync(
+    snapshots: dict[str, set[PluginIdentity]],
+) -> tuple[set[PluginIdentity], dict[str, set[PluginIdentity]]]:
+    union: set[PluginIdentity] = set().union(*snapshots.values()) if snapshots else set()
+    missing = {account: union - plugins for account, plugins in snapshots.items()}
+    return union, missing
+
+
+def format_plugin_names(plugins: set[PluginIdentity]) -> str:
+    if not plugins:
+        return "(none)"
+    return ", ".join(f"{marketplace}/{plugin}" for marketplace, plugin in sorted(plugins))
+
+
+def parse_apps_needing_auth(result: object) -> list[str]:
+    if not isinstance(result, dict) or not isinstance(result.get("appsNeedingAuth"), list):
+        raise PluginSyncError(PLUGIN_INSTALL_METHOD, "invalid plugin install response", recoverable=True)
+    app_names: set[str] = set()
+    for app in result["appsNeedingAuth"]:
+        if not isinstance(app, dict) or not isinstance(app.get("name"), str):
+            raise PluginSyncError(
+                PLUGIN_INSTALL_METHOD,
+                "invalid plugin install response",
+                recoverable=True,
+            )
+        app_names.add(app["name"])
+    return sorted(app_names)
+
+
+def read_account_plugins(client: AppServerClient) -> dict[PluginIdentity, str]:
+    return installed_remote_plugin_ids(client.request(PLUGIN_INSTALLED_METHOD, {}))
+
+
+def command_plugins_sync(config: Config, namespace: argparse.Namespace) -> int:
+    accounts = [config.accounts[name] for name in sorted(config.accounts)]
+    snapshots: dict[str, dict[PluginIdentity, str]] = {}
+    try:
+        for account in accounts:
+            with AppServerClient(config, account) as client:
+                snapshots[account.name] = read_account_plugins(client)
+    except (ConfigError, PluginSyncError) as exc:
+        method = exc.method if isinstance(exc, PluginSyncError) else "app-server"
+        reason = exc.reason if isinstance(exc, PluginSyncError) else "Codex executable unavailable"
+        print(
+            f"plugins-sync: snapshot failed for {account.name} at {method}: {reason}; "
+            "no installations performed",
+            file=sys.stderr,
+        )
+        return 2
+
+    snapshot_names = {name: set(plugins) for name, plugins in snapshots.items()}
+    union, missing = plan_plugin_sync(snapshot_names)
+    remote_ids: dict[PluginIdentity, str] = {}
+    for account in accounts:
+        for identity, remote_id in snapshots[account.name].items():
+            previous_id = remote_ids.get(identity)
+            if previous_id is not None and previous_id != remote_id:
+                print(
+                    f"plugins-sync: conflicting remote IDs for "
+                    f"{identity[0]}/{identity[1]}; no installations performed",
+                    file=sys.stderr,
+                )
+                return 2
+            remote_ids[identity] = remote_id
+    action = "apply" if namespace.apply else "preview"
+    print(f"plugins-sync {action}: {len(union)} installed remote plugin(s) in union")
+    for account in accounts:
+        current = set(snapshots[account.name])
+        print(
+            f"  {account.name}: present [{format_plugin_names(current & union)}]; "
+            f"missing [{format_plugin_names(missing[account.name])}]"
+        )
+    if not namespace.apply:
+        return 0
+
+    failures: list[str] = []
+    for account in accounts:
+        try:
+            with AppServerClient(config, account) as client:
+                for marketplace_name, plugin_name in sorted(missing[account.name]):
+                    try:
+                        result = client.request(
+                            PLUGIN_INSTALL_METHOD,
+                            {
+                                "remoteMarketplaceName": marketplace_name,
+                                "pluginName": remote_ids[(marketplace_name, plugin_name)],
+                            },
+                        )
+                        apps = parse_apps_needing_auth(result)
+                    except PluginSyncError as exc:
+                        failures.append(
+                            f"{account.name} {marketplace_name}/{plugin_name}: "
+                            f"{exc.method}: {exc.reason}"
+                        )
+                        if not exc.recoverable:
+                            break
+                    else:
+                        if apps:
+                            print(
+                                f"  {account.name} {marketplace_name}/{plugin_name}: "
+                                f"auth pending for {', '.join(apps)}"
+                            )
+                        else:
+                            print(f"  {account.name} {marketplace_name}/{plugin_name}: installed")
+        except (ConfigError, PluginSyncError) as exc:
+            method = exc.method if isinstance(exc, PluginSyncError) else "app-server"
+            reason = exc.reason if isinstance(exc, PluginSyncError) else "Codex executable unavailable"
+            failures.append(f"{account.name} install {method}: {reason}")
+
+        # A fresh app-server avoids the pre-install in-memory catalog snapshot.
+        try:
+            with AppServerClient(config, account) as client:
+                actual = set(read_account_plugins(client))
+            absent = union - actual
+            if absent:
+                failures.append(
+                    f"{account.name} {PLUGIN_INSTALLED_METHOD}: expected plugins missing: "
+                    f"{format_plugin_names(absent)}"
+                )
+        except (ConfigError, PluginSyncError) as exc:
+            method = exc.method if isinstance(exc, PluginSyncError) else "app-server"
+            reason = exc.reason if isinstance(exc, PluginSyncError) else "Codex executable unavailable"
+            failures.append(f"{account.name} readback {method}: {reason}")
+
+    if failures:
+        print("plugins-sync: completed with failures:", file=sys.stderr)
+        for failure in failures:
+            print(f"  {failure}", file=sys.stderr)
+        return 1
+    print("plugins-sync: all accounts match the remote plugin union")
+    return 0
+
+
 def ensure_account_home(account: Account) -> None:
     account.home.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
@@ -523,6 +954,24 @@ def command_run(config: Config, namespace: argparse.Namespace) -> None:
         forwarded.pop(0)
     path = target_directory(forwarded)
     account, matched_root = select_account(config, path, namespace.account)
+    if "resume" in forwarded:
+        from codex_resume import ResumeCancelled, ResumeError, route_resume
+
+        try:
+            resumed = route_resume(
+                forwarded,
+                {name: item.home for name, item in config.accounts.items()},
+                Path.cwd().resolve(strict=False),
+                explicit_account=namespace.account or os.environ.get("CODEX_ACCOUNT"),
+            )
+        except ResumeCancelled:
+            raise SystemExit(130) from None
+        except ResumeError as exc:
+            raise ConfigError(str(exc)) from exc
+        if resumed is not None:
+            account_name, forwarded = resumed
+            account = config.accounts[account_name]
+            matched_root = None
     if config.announce and matched_root:
         print(f"[codex-account] path rule: {matched_root}", file=sys.stderr)
     exec_codex(config, account, forwarded)
@@ -547,6 +996,11 @@ def command_list(config: Config) -> int:
         roots = sorted(root for root, selected in config.paths.items() if selected == name)
         for root in roots:
             print(f"  path: {root}")
+        exact_roots = sorted(
+            root for root, selected in config.exact_paths.items() if selected == name
+        )
+        for root in exact_roots:
+            print(f"  exact path: {root}")
     return 0
 
 
@@ -728,6 +1182,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("list", help="アカウントとパス規則を一覧表示")
 
+    plugins_sync_parser = subparsers.add_parser(
+        "plugins-sync",
+        help="各アカウントのインストール済みremote pluginを同期（既定はpreview）",
+    )
+    plugins_sync_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="不足pluginをインストールして結果を確認",
+    )
+
     status_parser = subparsers.add_parser("status", help="tokenのローカル状態を安全に表示")
     status_parser.add_argument("account", nargs="?")
     status_parser.add_argument("--all", action="store_true")
@@ -787,6 +1251,8 @@ def main() -> int:
             return command_which(config, namespace)
         if namespace.command == "list":
             return command_list(config)
+        if namespace.command == "plugins-sync":
+            return command_plugins_sync(config, namespace)
         if namespace.command == "status":
             return command_status(config, namespace)
         if namespace.command == "prepare":

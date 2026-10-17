@@ -5,5 +5,5 @@ install:
 
 test:
 	bash -n install.sh bin/codex tests/test_install.sh
-	python3 -m unittest -v tests/test_codex_account.py
+	python3 -m unittest discover -v -s tests -p 'test_*.py'
 	bash tests/test_install.sh

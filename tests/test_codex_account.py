@@ -10,7 +10,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -30,6 +30,98 @@ def fake_jwt(payload: dict[str, object]) -> str:
     return f"header.{encoded}.signature"
 
 
+class FakePluginWorld:
+    def __init__(
+        self,
+        plugins: dict[str, set[tuple[str, str]]],
+        *,
+        failed_snapshot_account: str | None = None,
+        apps_needing_auth: dict[tuple[str, str, str], list[str]] | None = None,
+    ):
+        self.plugins = {name: set(installed) for name, installed in plugins.items()}
+        self.failed_snapshot_account = failed_snapshot_account
+        self.apps_needing_auth = apps_needing_auth or {}
+        self.install_calls: list[tuple[str, str, str, dict[str, object]]] = []
+        self.mutation_started = False
+
+    @staticmethod
+    def remote_plugin_id(identity: tuple[str, str]) -> str:
+        return f"remote-id:{identity[0]}:{identity[1]}"
+
+    def client(self, config: module.Config, account: module.Account) -> FakePluginClient:
+        return FakePluginClient(self, account)
+
+
+class FakePluginClient:
+    def __init__(self, world: FakePluginWorld, account: module.Account):
+        self.world = world
+        self.account = account
+
+    def __enter__(self) -> FakePluginClient:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        return None
+
+    def request(self, method: str, params: dict[str, object]) -> object:
+        if method == module.PLUGIN_INSTALLED_METHOD:
+            if (
+                self.account.name == self.world.failed_snapshot_account
+                and not self.world.mutation_started
+            ):
+                return {
+                    "marketplaces": [],
+                    "marketplaceLoadErrors": [{"message": "private local path"}],
+                }
+            grouped: dict[str, list[dict[str, object]]] = {}
+            for marketplace, plugin in sorted(self.world.plugins[self.account.name]):
+                grouped.setdefault(marketplace, []).append(
+                    {
+                        "name": plugin,
+                        "remotePluginId": self.world.remote_plugin_id((marketplace, plugin)),
+                        "source": {"type": "remote"},
+                        "installed": True,
+                    }
+                )
+            return {
+                "marketplaces": [
+                    {"name": name, "plugins": rows} for name, rows in sorted(grouped.items())
+                ],
+                "marketplaceLoadErrors": [],
+            }
+        if method == module.PLUGIN_INSTALL_METHOD:
+            marketplace = str(params["remoteMarketplaceName"])
+            remote_plugin_id = str(params["pluginName"])
+            identity = next(
+                (
+                    (candidate_marketplace, candidate_plugin)
+                    for account_plugins in self.world.plugins.values()
+                    for candidate_marketplace, candidate_plugin in account_plugins
+                    if self.world.remote_plugin_id(
+                        (candidate_marketplace, candidate_plugin)
+                    )
+                    == remote_plugin_id
+                ),
+                None,
+            )
+            if identity is None or identity[0] != marketplace:
+                raise AssertionError("plugin/install did not receive the remote plugin ID")
+            plugin = identity[1]
+            self.world.mutation_started = True
+            self.world.install_calls.append(
+                (self.account.name, marketplace, remote_plugin_id, params)
+            )
+            self.world.plugins[self.account.name].add(identity)
+            names = self.world.apps_needing_auth.get(
+                (self.account.name, marketplace, plugin), []
+            )
+            return {
+                "authPolicy": "ON_USE",
+                "appsNeedingAuth": [{"name": name} for name in names],
+            }
+        raise AssertionError(f"unexpected RPC method: {method}")
+
+
 class CodexAccountTests(unittest.TestCase):
     def setUp(self) -> None:
         self.original_account = os.environ.pop("CODEX_ACCOUNT", None)
@@ -46,6 +138,7 @@ class CodexAccountTests(unittest.TestCase):
             shared_home=root / "personal",
             accounts={"personal": self.personal, "work": self.work},
             paths={root / "projects": "work", root / "projects" / "personal": "personal"},
+            exact_paths={root / "projects" / "personal" / "only": "work"},
         )
 
     def tearDown(self) -> None:
@@ -64,6 +157,20 @@ class CodexAccountTests(unittest.TestCase):
         )
         self.assertEqual(account.name, "personal")
         self.assertEqual(matched, root / "projects" / "personal")
+
+    def test_exact_path_rule_matches_only_the_exact_directory(self) -> None:
+        root = Path(self.temp_dir.name)
+        exact, exact_match = module.select_account(
+            self.config, root / "projects" / "personal" / "only"
+        )
+        nested, nested_match = module.select_account(
+            self.config, root / "projects" / "personal" / "only" / "repo"
+        )
+
+        self.assertEqual(exact.name, "work")
+        self.assertEqual(exact_match, root / "projects" / "personal" / "only")
+        self.assertEqual(nested.name, "personal")
+        self.assertEqual(nested_match, root / "projects" / "personal")
 
     def test_path_prefix_collision_does_not_match(self) -> None:
         root = Path(self.temp_dir.name)
@@ -172,6 +279,135 @@ class CodexAccountTests(unittest.TestCase):
             self.assertEqual(module.command_shell_init(), 0)
 
         self.assertEqual(output.getvalue(), f'codex() {{ command {expected} "$@"; }}\n')
+
+    def test_plugin_sync_plans_union_of_installed_remote_plugins(self) -> None:
+        response = {
+            "marketplaces": [
+                {
+                    "name": "market",
+                    "plugins": [
+                        {
+                            "name": "remote",
+                            "remotePluginId": "remote-id",
+                            "source": {"type": "remote"},
+                            "installed": True,
+                        },
+                        {"name": "uninstalled", "source": {"type": "remote"}, "installed": False},
+                        {"name": "local", "source": {"type": "local"}, "installed": True},
+                    ],
+                }
+            ],
+            "marketplaceLoadErrors": [],
+        }
+        snapshots = {
+            "personal": module.installed_remote_plugins(response),
+            "work": {("other-market", "plugin")},
+        }
+
+        union, missing = module.plan_plugin_sync(snapshots)
+
+        self.assertEqual(union, {("market", "remote"), ("other-market", "plugin")})
+        self.assertEqual(missing["personal"], {("other-market", "plugin")})
+        self.assertEqual(missing["work"], {("market", "remote")})
+
+    def test_plugin_sync_load_failure_prevents_all_installs(self) -> None:
+        world = FakePluginWorld(
+            {
+                "personal": {("market", "plugin")},
+                "work": set(),
+            },
+            failed_snapshot_account="work",
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.object(module, "AppServerClient", side_effect=world.client),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            result = module.command_plugins_sync(self.config, module.argparse.Namespace(apply=True))
+
+        self.assertEqual(result, 2)
+        self.assertEqual(world.install_calls, [])
+        self.assertIn("no installations performed", stderr.getvalue())
+
+    def test_plugin_sync_reports_apps_needing_auth_without_starting_oauth(self) -> None:
+        world = FakePluginWorld(
+            {"personal": {("market", "plugin")}, "work": set()},
+            apps_needing_auth={("work", "market", "plugin"): ["Drive", "Slack"]},
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.object(module, "AppServerClient", side_effect=world.client),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            result = module.command_plugins_sync(self.config, module.argparse.Namespace(apply=True))
+
+        self.assertEqual(result, 0)
+        self.assertIn("auth pending for Drive, Slack", stdout.getvalue())
+        self.assertEqual(len(world.install_calls), 1)
+        self.assertEqual(
+            world.install_calls[0][2],
+            world.remote_plugin_id(("market", "plugin")),
+        )
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_plugin_sync_rpc_errors_report_only_http_status(self) -> None:
+        client = module.AppServerClient(self.config, self.work)
+        rpc_error = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32600,
+                "message": (
+                    "request to https://private.example/plugins/pages?token=secret "
+                    "failed with status 404 Plugin not found"
+                ),
+            },
+        }
+        with (
+            patch.object(client, "_send"),
+            patch.object(client, "_read_message", return_value=rpc_error),
+            self.assertRaises(module.PluginSyncError) as raised,
+        ):
+            client.request("plugin/install", {})
+
+        self.assertEqual(str(raised.exception), "JSON-RPC error -32600 (HTTP 404)")
+        self.assertNotIn("private.example", str(raised.exception))
+        self.assertNotIn("secret", str(raised.exception))
+
+    def test_plugin_sync_readback_uses_fresh_client(self) -> None:
+        world = FakePluginWorld(
+            {"personal": {("market", "plugin")}, "work": set()}
+        )
+        def cached_client(config, account):
+            client = world.client(config, account)
+            snapshot = client.request(module.PLUGIN_INSTALLED_METHOD, {})
+            original_request = client.request
+            def request(method, params):
+                if method == module.PLUGIN_INSTALLED_METHOD:
+                    return snapshot
+                return original_request(method, params)
+            client.request = request
+            return client
+        with patch.object(module, "AppServerClient", side_effect=cached_client), redirect_stdout(io.StringIO()):
+            result = module.command_plugins_sync(self.config, module.argparse.Namespace(apply=True))
+        self.assertEqual(result, 0)
+        self.assertEqual(len(world.install_calls), 1)
+
+    def test_plugin_sync_apply_is_idempotent(self) -> None:
+        world = FakePluginWorld(
+            {"personal": {("market", "plugin")}, "work": {("market", "plugin")}}
+        )
+        stdout = io.StringIO()
+        with patch.object(module, "AppServerClient", side_effect=world.client), redirect_stdout(stdout):
+            result = module.command_plugins_sync(self.config, module.argparse.Namespace(apply=True))
+
+        self.assertEqual(result, 0)
+        self.assertEqual(world.install_calls, [])
+        self.assertIn("all accounts match the remote plugin union", stdout.getvalue())
 
 
 if __name__ == "__main__":

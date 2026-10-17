@@ -33,6 +33,7 @@ HOME="${test_home}" SHELL=/bin/bash \
 grep -F 'default_account = "default"' "${config_path}" >/dev/null
 grep -F '# >>> codex-account-manager >>>' "${test_home}/.bashrc" >/dev/null
 test ! -L "${install_prefix}/bin/codex"
+test -f "${install_prefix}/bin/codex_resume.py"
 backup_link="$(find "${install_prefix}/share/codex-account/backups" -type l -name 'codex.*' -print -quit)"
 test -n "${backup_link}"
 test "$(readlink -- "${backup_link}")" = "${fake_codex}"
@@ -54,6 +55,12 @@ explicit_output="$({
 grep -Fx 'CODEX_ACCOUNT=' <<<"${explicit_output}" >/dev/null
 grep -F 'CODEX_ACCOUNT_ACTIVE=default' <<<"${explicit_output}" >/dev/null
 grep -F 'ARGS=-c cli_auth_credentials_store="file" --version' <<<"${explicit_output}" >/dev/null
+
+resume_help_output="$({
+  env -u CODEX_ACCOUNT HOME="${test_home}" CODEX_ACCOUNTS_CONFIG="${config_path}" \
+    "${install_prefix}/bin/codex" resume --help
+} 2>/dev/null)"
+grep -F 'ARGS=-c cli_auth_credentials_store="file" resume --help' <<<"${resume_help_output}" >/dev/null
 
 shell_init_output="$(
   HOME="${test_home}" CODEX_ACCOUNTS_CONFIG="${config_path}" \
