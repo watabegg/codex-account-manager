@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Claude Code のアカウントを設定ディレクトリ単位で選ぶ。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+
+SHARED_ITEMS = (
+    "settings.json", "CLAUDE.md", "skills", "commands", "agents",
+    "plugins", "hooks", "keybindings.json", "output-styles",
+)
+AUTH_OVERRIDES = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_PROFILE", "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+)
+
+
+class ConfigError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Account:
+    name: str
+    label: str
+    home: Path
+    native: bool = False
+
+
+@dataclass(frozen=True)
+class Config:
+    path: Path
+    binary: Path
+    shared_home: Path
+    default: str
+    announce: bool
+    accounts: dict[str, Account]
+    paths: dict[Path, str]
+    exact_paths: dict[Path, str]
+
+
+def expand_path(value: str) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(value))).resolve(strict=False)
+
+
+def load_config() -> Config:
+    path = expand_path(os.environ.get(
+        "CLAUDE_ACCOUNTS_CONFIG", str(Path.home() / ".config/claude-accounts/config.toml")
+    ))
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ConfigError(f"設定ファイルがありません: {path}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError("設定ファイルのTOMLが不正です") from exc
+    if raw.get("version") != 1:
+        raise ConfigError("version = 1 を指定してください")
+    rows = raw.get("accounts")
+    if not isinstance(rows, dict) or not rows:
+        raise ConfigError("[accounts.<name>] を1つ以上定義してください")
+    accounts = {}
+    for name, row in rows.items():
+        validate_name(name)
+        if not isinstance(row, dict) or not isinstance(row.get("home"), str):
+            raise ConfigError(f"accounts.{name}.home がありません")
+        native = row.get("native", False)
+        if not isinstance(native, bool):
+            raise ConfigError(f"accounts.{name}.native は真偽値で指定してください")
+        home = expand_path(row["home"])
+        if native and home != (Path.home() / ".claude").resolve():
+            raise ConfigError("native = true は ~/.claude にだけ指定できます")
+        if any(account.home == home for account in accounts.values()):
+            raise ConfigError("複数アカウントに同じ設定ディレクトリを指定できません")
+        accounts[name] = Account(name, str(row.get("label", name)), home, native)
+    default = raw.get("default_account")
+    if not isinstance(default, str) or default not in accounts:
+        raise ConfigError("default_account が未定義です")
+    mappings = []
+    for section in ("paths", "exact_paths"):
+        entries = raw.get(section, {})
+        if not isinstance(entries, dict):
+            raise ConfigError(f"[{section}] はパス = アカウント名で指定してください")
+        mapping = {}
+        for root, name in entries.items():
+            if not isinstance(name, str) or name not in accounts:
+                raise ConfigError(f"{section} のアカウントが未定義です: {root}")
+            mapping[expand_path(root)] = name
+        mappings.append(mapping)
+    binary = os.environ.get("CLAUDE_ACCOUNT_REAL_CLAUDE", raw.get("claude_binary"))
+    shared = raw.get("shared_home", str(Path.home() / ".claude"))
+    if not isinstance(binary, str) or not isinstance(shared, str):
+        raise ConfigError("claude_binary と shared_home はパス文字列で指定してください")
+    # Native Claude は claude -> versions/2.x.y のリンクで配布される。
+    # resolve() するとプロセス名もバージョン番号になり、Herdr等が識別できない。
+    binary_path = Path(os.path.expandvars(os.path.expanduser(binary))).absolute()
+    return Config(path, binary_path, expand_path(shared), default,
+                  bool(raw.get("announce", True)), accounts, *mappings)
+
+
+def validate_name(name: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
+        raise ConfigError("アカウント名は英数字で始まる64文字以内の英数字・_-で指定してください")
+
+
+def write_config(config: Config, content: str) -> Config:
+    descriptor, name = tempfile.mkstemp(prefix=".config.", dir=config.path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, config.path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return load_config()
+
+
+def select_account(config: Config, directory: Path, explicit: str | None = None) -> Account:
+    name = explicit or os.environ.get("CLAUDE_ACCOUNT")
+    if not name:
+        name = config.exact_paths.get(directory)
+    if not name:
+        matches = [root for root in config.paths if directory.is_relative_to(root)]
+        name = config.paths[max(matches, key=lambda root: len(root.parts))] if matches else config.default
+    if name not in config.accounts:
+        raise ConfigError(f"未定義のアカウントです: {name}")
+    return config.accounts[name]
+
+
+def prepare(config: Config, account: Account) -> None:
+    account.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if account.home == config.shared_home:
+        return
+    for item in SHARED_ITEMS:
+        source = config.shared_home / item
+        destination = account.home / item
+        if source.exists() and not destination.exists() and not destination.is_symlink():
+            destination.symlink_to(source, target_is_directory=source.is_dir())
+
+
+def add_account(config: Config, name: str, label: str | None, home: str | None) -> Config:
+    validate_name(name)
+    if name in config.accounts:
+        raise ConfigError(f"すでに定義済みのアカウントです: {name}")
+    directory = expand_path(home) if home else config.shared_home.parent / f".claude-{name}"
+    if any(account.home == directory for account in config.accounts.values()):
+        raise ConfigError(f"別アカウントが同じ設定ディレクトリを使用しています: {directory}")
+    quote = json.dumps
+    content = config.path.read_text(encoding="utf-8").rstrip()
+    content += f"\n\n[accounts.{quote(name)}]\nlabel = {quote(label or name)}\nhome = {quote(str(directory))}\n"
+    return write_config(config, content)
+
+
+def map_path(config: Config, name: str, value: str) -> Config:
+    root = expand_path(value)
+    if root in config.paths:
+        if config.paths[root] == name:
+            return config
+        raise ConfigError(f"このパスは {config.paths[root]} に割当済みです: {root}")
+    lines = config.path.read_text(encoding="utf-8").splitlines(keepends=True)
+    start = next((i for i, line in enumerate(lines)
+                  if re.fullmatch(r"\[paths\]\s*(?:#.*)?", line.strip())), None)
+    entry = f"{json.dumps(str(root))} = {json.dumps(name)}\n"
+    if start is None:
+        content = "".join(lines).rstrip() + "\n\n[paths]\n" + entry
+    else:
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
+        if lines and not lines[end - 1].endswith("\n"):
+            lines[end - 1] += "\n"
+        lines.insert(end, entry)
+        content = "".join(lines)
+    return write_config(config, content)
+
+
+def account_env(account: Account) -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("CLAUDE_ACCOUNT", None)
+    # ~/.claude を明示設定すると ~/.claude.json の場所が変わるため、
+    # 既存ログインを使う native アカウントでは変数を外す。
+    if account.native:
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        env["CLAUDE_CONFIG_DIR"] = str(account.home)
+    env["CLAUDE_ACCOUNT_ACTIVE"] = account.name
+    router_dir = str(Path(__file__).resolve().parent)
+    entries = env.get("PATH", "").split(os.pathsep)
+    env["PATH"] = os.pathsep.join([router_dir, *(p for p in entries if p != router_dir)])
+    return env
+
+
+def claude_argv(config: Config, args: list[str]) -> list[str]:
+    if not config.binary.is_file() or not os.access(config.binary, os.X_OK):
+        raise ConfigError(f"Claude実体が見つからないか実行できません: {config.binary}")
+    router = Path(__file__).resolve().parent
+    if config.binary.resolve() in ((router / "claude").resolve(), (router / "claude-account").resolve()):
+        raise ConfigError("claude_binary にルーター自身は指定できません")
+    return [str(config.binary), *args]
+
+
+def warn_auth_overrides() -> None:
+    names = [name for name in AUTH_OVERRIDES if os.environ.get(name)]
+    if names:
+        print("[claude-account] 環境変数が保存済みログインより優先される場合があります: "
+              + ", ".join(names), file=sys.stderr)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="登録済みアカウント")
+    which = commands.add_parser("which", help="ディレクトリに対応するアカウント")
+    which.add_argument("path", nargs="?", default=str(Path.cwd()))
+    for command in ("add", "login"):
+        sub = commands.add_parser(command)
+        sub.add_argument("name", **({"nargs": "?"} if command == "login" else {}))
+        sub.add_argument("--label")
+        sub.add_argument("--home")
+        sub.add_argument("--path", action="append", default=[])
+        if command == "login":
+            sub.add_argument("--email")
+            sub.add_argument("--sso", action="store_true")
+    mapping = commands.add_parser("map")
+    mapping.add_argument("name")
+    mapping.add_argument("path")
+    status = commands.add_parser("status")
+    status.add_argument("name", nargs="?")
+    status.add_argument("--all", action="store_true")
+    status.add_argument("--json", action="store_true")
+    logout = commands.add_parser("logout")
+    logout.add_argument("name", nargs="?")
+    logout.add_argument("--yes", action="store_true", required=True)
+    commands.add_parser("prepare")
+    commands.add_parser("shell-init")
+    run = commands.add_parser("run")
+    run.add_argument("--account")
+    run.add_argument("args", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    if args.command == "shell-init":
+        router = str(Path(__file__).resolve().parent)
+        print(f"export PATH={shlex.quote(router)}:\"$PATH\"")
+        print("unalias claude 2>/dev/null || true")
+        print(f"claude() {{ command {shlex.quote(router + '/claude')} \"$@\"; }}")
+        return 0
+    config = load_config()
+    if args.command == "list":
+        for account in config.accounts.values():
+            print(f"{account.name}\t{account.label}\t{account.home}"
+                  + ("\t(default)" if account.name == config.default else ""))
+        return 0
+    if args.command == "which":
+        print(select_account(config, expand_path(args.path)).name)
+        return 0
+    if args.command == "prepare":
+        for account in config.accounts.values():
+            prepare(config, account)
+        return 0
+    name = getattr(args, "name", None) or getattr(args, "account", None)
+    if args.command == "add" or (args.command == "login" and name and name not in config.accounts):
+        config = add_account(config, name, args.label, args.home)
+    account = select_account(config, Path.cwd().resolve(), name)
+    if args.command in ("add", "login"):
+        for root in args.path:
+            config = map_path(config, account.name, root)
+    if args.command == "map":
+        map_path(config, account.name, args.path)
+        return 0
+    if args.command == "add":
+        prepare(config, account)
+        print(f"追加: {account.name} ({account.home})")
+        return 0
+    if args.command == "status":
+        accounts = list(config.accounts.values()) if args.all else [account]
+        warn_auth_overrides()
+        result = 0
+        statuses = []
+        for selected in accounts:
+            if not args.json:
+                print(f"{selected.name} — {selected.label}", flush=True)
+            command = claude_argv(config, ["auth", "status", "--json" if args.json else "--text"])
+            if args.json and args.all:
+                completed = subprocess.run(command, env=account_env(selected), stdout=subprocess.PIPE, text=True)
+                try:
+                    status = json.loads(completed.stdout)
+                except json.JSONDecodeError as exc:
+                    raise ConfigError(f"{selected.name}: Claude auth status がJSONを返しませんでした") from exc
+                statuses.append({"account": selected.name, "status": status})
+                code = completed.returncode
+            else:
+                code = subprocess.call(command, env=account_env(selected))
+            result = result or code
+        if args.json and args.all:
+            print(json.dumps(statuses, ensure_ascii=False, indent=2))
+        return result
+    if args.command == "run":
+        forwarded = args.args[1:] if args.args[:1] == ["--"] else args.args
+    elif args.command == "login":
+        forwarded = ["auth", "login", "--claudeai"]
+        if args.email:
+            forwarded += ["--email", args.email]
+        if args.sso:
+            forwarded += ["--sso"]
+    else:
+        forwarded = ["auth", "logout"]
+    command = claude_argv(config, forwarded)
+    prepare(config, account)
+    warn_auth_overrides()
+    if config.announce and sys.stderr.isatty():
+        print(f"[claude-account] {account.name} — {account.label}", file=sys.stderr)
+    os.execve(command[0], command, account_env(account))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (ConfigError, OSError) as exc:
+        print(f"claude-account: {exc}", file=sys.stderr)
+        raise SystemExit(1)

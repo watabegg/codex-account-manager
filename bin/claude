@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+router_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+account_args=()
+if [[ "${1-}" == --account ]]; then
+  [[ -n "${2-}" ]] || { echo 'claude: --account requires a name' >&2; exit 2; }
+  account_args=(--account "$2")
+  shift 2
+elif [[ "${1-}" == --account=* ]]; then
+  [[ -n "${1#--account=}" ]] || { echo 'claude: --account requires a name' >&2; exit 2; }
+  account_args=(--account "${1#--account=}")
+  shift
+fi
+exec "${router_dir}/claude-account" run "${account_args[@]}" -- "$@"

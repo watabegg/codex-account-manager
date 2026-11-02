@@ -174,6 +174,44 @@ DBの読み取り失敗や同名・同IDの曖昧さはエラーにし、別の�
 いずれかのアカウントにインストール済みのリモートプラグインを対象にし、削除や認証情報のコピーは行いません。
 外部サービスへの接続が必要な場合は対象を表示します。通常のCodex起動時には自動同期しません。
 
+## Claude Code のアカウント切り替え
+
+本機能は、Claude Code 向けのアカウント切り替えを行う独立したルーターを提供します。
+動作にはインストール済みの Claude Code、Bash、Python 3.11 以上が必要です。
+インストールは `./install-claude.sh --shell-hook` を実行し、`exec "$SHELL" -l` でシェルを再読み込みします（現在のシェルのみで有効化する場合は `eval "$(claude-account shell-init)"`）。
+インストーラーは `--prefix`、`--config`、`--claude-binary` オプションに対応します。
+ルーター本体は `~/.local/share/claude-account/bin` に配置され、`~/.local/bin/claude-account` へシンボリックリンクされます。
+ネイティブの `~/.local/bin/claude` は変更されないため、公式アップデータによる新しいリンク先が起動ごとにそのまま反映されます。
+起動には `claude` のリンクパスを使い、Herdrなどがプロセス名からClaudeを識別できるようにします。
+
+アカウントの認証対象は Claude サブスクリプションの OAuth ログインです（[公式ドキュメント](https://code.claude.com/docs/en/authentication#log-in-with-multiple-accounts)）。
+`claude-account login work --label "Work" --path "$HOME/src/work"` を実行すると、必要に応じて追加アカウントを作成し、公式ブラウザログイン（`auth login --claudeai`）を開始します（`--email` や `--sso` にも対応）。
+既存のログインはデフォルトとして保持され、ネイティブの `~/.claude` では `CLAUDE_CONFIG_DIR` が未設定（UNSET）のまま維持されます（明示的に設定するとグローバルメタデータの保存場所が変わるため）。
+これにより既存の `~/.claude.json` がそのまま使われます（元々明示的な `CLAUDE_CONFIG_DIR` が設定されていた場合はそのモードが維持されます）。
+設定ファイルは `~/.config/claude-accounts/config.toml`（バージョン 1）で管理され、環境変数 `CLAUDE_ACCOUNTS_CONFIG` や `CLAUDE_ACCOUNT_REAL_CLAUDE` で上書き可能です。
+
+アカウントの指定には `claude --account work`、`claude --account=work -p "..."`、または `CLAUDE_ACCOUNT=work claude` を使用します（`--account` は必ず先頭に指定する必要があります）。
+アカウント解決の優先順位は、明示的引数 > 環境変数 `CLAUDE_ACCOUNT` > `exact_paths` > ディレクトリパスの最長一致 > `default_account` です。
+アカウントはプロセス起動時に決定され、ネストして起動された子プロセスの Claude はカレントディレクトリに基づいて再選択を行い、親プロセスの一度限りの `CLAUDE_ACCOUNT` 指定は継承しません。
+
+主なコマンド操作:
+
+- アカウント追加とパスマッピング: `claude-account add work --path "$HOME/src/work"`、`claude-account map work DIR`
+- 一覧表示と判定: `claude-account list`、`claude-account which "$PWD"`
+- 状態確認とログアウト: `claude-account status --all`、`claude-account status work --json`、`claude-account logout work --yes`
+- 共有項目の同期: `claude-account prepare`
+
+追加アカウント `work` の設定は `~/.claude-work` に保存されます。
+元ファイルが存在する場合、`settings.json`、`CLAUDE.md`、`skills`、`commands`、`agents`、`plugins`、`hooks`、`keybindings.json`、`output-styles` がシンボリックリンクで共有されます（既存ファイルは上書きされません）。
+`prepare` コマンドで新規共有項目をリンクできるほか、起動時にも選択アカウントに対して prepare が行われます。
+一方、認証情報（`.credentials.json`）、グローバルメタデータ（`.claude.json`）、会話履歴やプロジェクト情報はアカウントごとに分離され、リンクや複製は行われません。
+そのため、`.claude.json` 内のユーザー範囲 MCP 定義はアカウントごとに追加設定が必要です。
+
+環境変数に設定された API キー、トークン、プロバイダ指定や `settings.json` の `apiKeyHelper` は、保存されたブラウザログインより優先される場合があります。
+ルーターは競合する環境変数の変数名のみを警告し（値は非表示）、外部認証情報を削除しません。
+外部認証情報で上書きされている場合、アカウント間の完全な隔離は保証されません。
+現在アクティブな認証情報は公式の `auth status` に委譲する `status` サブコマンドで確認できます。
+
 ## 開発
 
 ```bash
