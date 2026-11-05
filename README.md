@@ -152,6 +152,18 @@ codex-account probe [NAME] --yes
 `probe --yes`だけはモデル呼び出しを1回行い、自動refreshを含む実通信経路を確認します。
 `logout`は認証を削除するため、`--yes`を必須にしています。
 
+## 非対話シェルでの切り替え（install-shim）
+
+`shell-init` の関数は対話シェルでしか効かない。`nohup bash -c "codex exec …"` や各種エージェントが起動する非対話シェルでは、PATH 上の `codex` が npm（mise 配下の node）の実体に直接解決され、アカウント切り替えを通らずに既定の `~/.codex` で動いてしまう。
+
+```sh
+codex-account install-shim          # npm の codex 実行ファイルを wrapper 経由の shim に置換
+codex-account install-shim --check  # 置換済みかだけ確認（未置換なら exit 1）
+codex-account doctor                # shim の状態も表示する
+```
+
+shim は `~/.local/bin/codex`（wrapper）を exec するだけで、wrapper は `codex_binary`（既定は `codex-raw` = node + codex.js 直叩き）で実体を起動するため再帰しない。`npm i -g @openai/codex` で更新すると symlink に戻るので、更新後に `install-shim` を再実行する。
+
 ## セッションについて
 
 `codex resume` は登録済みの全アカウントから、現在の作業ディレクトリのセッションを

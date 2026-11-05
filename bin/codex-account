@@ -1091,9 +1091,79 @@ def command_logout(config: Config, namespace: argparse.Namespace) -> None:
     exec_codex(config, account, ["logout"])
 
 
+
+SHIM_MARKER = "# codex-account shim"
+
+
+def shim_wrapper_path() -> Path:
+    return Path.home() / ".local" / "bin" / "codex"
+
+
+def shim_targets() -> list[Path]:
+    """npm が置く `codex` 実行ファイル（mise 配下の各 node）を列挙する。"""
+    root = Path.home() / ".local" / "share" / "mise" / "installs" / "node"
+    if not root.is_dir():
+        return []
+    return sorted(
+        candidate
+        for candidate in root.glob("*/bin/codex")
+        if candidate.is_symlink() or candidate.is_file()
+    )
+
+
+def shim_content() -> str:
+    return (
+        "#!/usr/bin/env bash\n"
+        f"{SHIM_MARKER}: 非対話シェルでも `codex` をアカウント管理経由にする。\n"
+        "# 実体の起動は codex-account が codex-raw（node + codex.js）で行うため再帰しない。\n"
+        f'exec "{shim_wrapper_path()}" "$@"\n'
+    )
+
+
+def shim_is_installed(target: Path) -> bool:
+    try:
+        return (not target.is_symlink()) and SHIM_MARKER in target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def command_install_shim(config: Config, namespace: argparse.Namespace) -> int:
+    wrapper = shim_wrapper_path()
+    if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
+        raise ConfigError(f"wrapper が見つかりません: {wrapper}")
+    if config.codex_binary.resolve() == wrapper.resolve():
+        raise ConfigError("codex_binary が wrapper 自身を指しています（再帰します）")
+    targets = shim_targets()
+    if not targets:
+        print("install-shim: mise 配下に npm の codex が見つかりません", file=sys.stderr)
+        return 1
+    status = 0
+    for target in targets:
+        if shim_is_installed(target):
+            print(f"ok      {target}")
+            continue
+        if namespace.check:
+            print(f"missing {target}（npm 直結のまま。`codex-account install-shim` で置換）")
+            status = 1
+            continue
+        if target.is_symlink():
+            print(f"replace {target} -> {os.readlink(target)}")
+            target.unlink()
+        else:
+            backup = target.with_name("codex.npm-original")
+            target.replace(backup)
+            print(f"replace {target}（元ファイルは {backup.name}）")
+        target.write_text(shim_content(), encoding="utf-8")
+        target.chmod(0o755)
+        print(f"ok      {target}")
+    return status
+
 def command_doctor(config: Config, namespace: argparse.Namespace) -> int:
     account = get_account(config, namespace.account)
     print_auth_status(account)
+    for target in shim_targets():
+        state = "ok" if shim_is_installed(target) else "missing（非対話シェルで wrapper を通りません）"
+        print(f"shim: {state} {target}")
     print(
         "\nCodex Doctor（認証ファイルの存在と通信経路を確認。"
         "tokenの実利用検証ではありません）",
@@ -1223,6 +1293,11 @@ def build_parser() -> argparse.ArgumentParser:
     logout_parser.add_argument("account", nargs="?")
     logout_parser.add_argument("--yes", action="store_true")
 
+    install_shim_parser = subparsers.add_parser(
+        "install-shim",
+        help="npm の codex 実行ファイルを wrapper 経由にして非対話シェルでも切替を効かせる",
+    )
+    install_shim_parser.add_argument("--check", action="store_true", help="置換せず状態だけ確認")
     doctor_parser = subparsers.add_parser("doctor", help="ローカル状態とCodex Doctorを実行")
     doctor_parser.add_argument("account", nargs="?")
 
@@ -1266,6 +1341,8 @@ def main() -> int:
         if namespace.command == "logout":
             command_logout(config, namespace)
             return 0
+        if namespace.command == "install-shim":
+            return command_install_shim(config, namespace)
         if namespace.command == "doctor":
             return command_doctor(config, namespace)
         if namespace.command == "probe":

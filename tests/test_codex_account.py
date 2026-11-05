@@ -412,3 +412,66 @@ class CodexAccountTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InstallShimTests(unittest.TestCase):
+    def _config(self, root: Path, wrapper: Path) -> object:
+        return module.Config(
+            path=root / "config.toml",
+            default_account="a",
+            announce=False,
+            codex_binary=root / "codex-raw",
+            shared_home=root / "shared",
+            accounts={"a": module.Account(name="a", label="a", home=root / "home-a")},
+            paths={},
+            exact_paths={},
+        )
+
+    def _world(self, tmp: str) -> tuple[Path, Path, Path, object]:
+        root = Path(tmp)
+        wrapper = root / "wrapper-codex"
+        wrapper.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+        (root / "codex-raw").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (root / "codex-raw").chmod(0o755)
+        bin_dir = root / "node" / "bin"
+        bin_dir.mkdir(parents=True)
+        real = root / "node" / "codex.js"
+        real.write_text("// npm entry\n", encoding="utf-8")
+        target = bin_dir / "codex"
+        target.symlink_to(Path("..") / "codex.js")
+        return root, wrapper, target, self._config(root, wrapper)
+
+    def test_install_shim_replaces_npm_symlink_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wrapper, target, config = self._world(tmp)
+            with (
+                patch.object(module, "shim_wrapper_path", return_value=wrapper),
+                patch.object(module, "shim_targets", return_value=[target]),
+            ):
+                check = module.command_install_shim(config, type("N", (), {"check": True})())
+                self.assertEqual(check, 1)
+                self.assertTrue(target.is_symlink())
+                installed = module.command_install_shim(config, type("N", (), {"check": False})())
+                self.assertEqual(installed, 0)
+                self.assertFalse(target.is_symlink())
+                content = target.read_text(encoding="utf-8")
+                self.assertIn(module.SHIM_MARKER, content)
+                self.assertIn(str(wrapper), content)
+                self.assertTrue(os.access(target, os.X_OK))
+                again = module.command_install_shim(config, type("N", (), {"check": True})())
+                self.assertEqual(again, 0)
+                self.assertTrue(module.shim_is_installed(target))
+
+    def test_install_shim_refuses_recursive_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wrapper, target, _ = self._world(tmp)
+            config = self._config(root, wrapper)
+            recursive = module.Config(**{**config.__dict__, "codex_binary": wrapper})
+            with (
+                patch.object(module, "shim_wrapper_path", return_value=wrapper),
+                patch.object(module, "shim_targets", return_value=[target]),
+            ):
+                with self.assertRaises(module.ConfigError):
+                    module.command_install_shim(recursive, type("N", (), {"check": False})())
+                self.assertTrue(target.is_symlink())
