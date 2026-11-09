@@ -490,6 +490,16 @@ def codex_argv(config: Config, args: list[str]) -> list[str]:
     ]
 
 
+def router_bin_dir() -> Path:
+    """ルーター実体のディレクトリ。
+
+    `~/.local/bin/codex-account` はこのディレクトリへのsymlinkとして置く。
+    `~/.local/bin/codex` はCodex standalone版のアップデーターが自分のリンクで
+    上書きするため、ラッパーはここに置いてPATHの先頭から参照する。
+    """
+    return Path(__file__).resolve(strict=False).parent
+
+
 def account_env(account: Account) -> dict[str, str]:
     env = os.environ.copy()
     env["CODEX_HOME"] = str(account.home)
@@ -501,7 +511,7 @@ def account_env(account: Account) -> dict[str, str]:
     # Codex配下のツールがさらに`codex`を起動するときも、このルーターを
     # 必ず経由させる。CLI本体のインストール先がPATH上で先行すると、
     # ツール側が設定したCODEX_HOMEをそのまま使って認証が混線するため。
-    router_dir = str(Path(__file__).resolve(strict=False).parent)
+    router_dir = str(router_bin_dir())
     path_entries = env.get("PATH", "").split(os.pathsep)
     env["PATH"] = os.pathsep.join(
         [router_dir, *(entry for entry in path_entries if entry != router_dir)]
@@ -1096,7 +1106,7 @@ SHIM_MARKER = "# codex-account shim"
 
 
 def shim_wrapper_path() -> Path:
-    return Path.home() / ".local" / "bin" / "codex"
+    return router_bin_dir() / "codex"
 
 
 def shim_targets() -> list[Path]:
@@ -1127,6 +1137,13 @@ def shim_is_installed(target: Path) -> bool:
         return False
 
 
+def shim_is_current(target: Path) -> bool:
+    try:
+        return (not target.is_symlink()) and target.read_text(encoding="utf-8") == shim_content()
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def command_install_shim(config: Config, namespace: argparse.Namespace) -> int:
     wrapper = shim_wrapper_path()
     if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
@@ -1139,8 +1156,18 @@ def command_install_shim(config: Config, namespace: argparse.Namespace) -> int:
         return 1
     status = 0
     for target in targets:
-        if shim_is_installed(target):
+        if shim_is_current(target):
             print(f"ok      {target}")
+            continue
+        if shim_is_installed(target):
+            # 旧版の shim は ~/.local/bin/codex を指しており、Codex の更新で迂回される。
+            if namespace.check:
+                print(f"stale   {target}（旧 wrapper を参照。`codex-account install-shim` で更新）")
+                status = 1
+                continue
+            target.write_text(shim_content(), encoding="utf-8")
+            target.chmod(0o755)
+            print(f"update  {target}")
             continue
         if namespace.check:
             print(f"missing {target}（npm 直結のまま。`codex-account install-shim` で置換）")
@@ -1162,7 +1189,12 @@ def command_doctor(config: Config, namespace: argparse.Namespace) -> int:
     account = get_account(config, namespace.account)
     print_auth_status(account)
     for target in shim_targets():
-        state = "ok" if shim_is_installed(target) else "missing（非対話シェルで wrapper を通りません）"
+        if shim_is_current(target):
+            state = "ok"
+        elif shim_is_installed(target):
+            state = "stale（旧 wrapper を参照。`codex-account install-shim` で更新）"
+        else:
+            state = "missing（非対話シェルで wrapper を通りません）"
         print(f"shim: {state} {target}")
     print(
         "\nCodex Doctor（認証ファイルの存在と通信経路を確認。"
@@ -1229,9 +1261,18 @@ def command_probe(config: Config, namespace: argparse.Namespace) -> int:
 
 
 def command_shell_init() -> int:
-    """bash/zshでcodexラッパーを確実に選ぶための関数定義を出力する。"""
-    wrapper = Path(__file__).resolve(strict=False).with_name("codex")
-    print(f"codex() {{ command {shlex.quote(str(wrapper))} \"$@\"; }}")
+    """bash/zshでcodexラッパーを確実に選ぶためのPATHと関数定義を出力する。
+
+    PATHはexportするため、このシェルから起動した非対話シェルや
+    エージェントでも`codex`がラッパーに解決される。
+    """
+    router_dir = shlex.quote(str(router_bin_dir()))
+    wrapper = shlex.quote(str(router_bin_dir() / "codex"))
+    print(f"__codex_account_dir={router_dir}")
+    # 隣接した重複は1回の置換では区切りが重なって残るため、消えるまで繰り返す。
+    print('PATH=":$PATH:"; while [ "${PATH#*:"$__codex_account_dir":}" != "$PATH" ]; do PATH="${PATH//:"$__codex_account_dir":/:}"; done; PATH="${PATH#:}"; PATH="${PATH%:}"')
+    print('export PATH="$__codex_account_dir${PATH:+:$PATH}"; unset __codex_account_dir')
+    print(f'codex() {{ command {wrapper} "$@"; }}')
     return 0
 
 

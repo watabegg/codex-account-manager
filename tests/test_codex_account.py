@@ -278,7 +278,15 @@ class CodexAccountTests(unittest.TestCase):
         with redirect_stdout(output):
             self.assertEqual(module.command_shell_init(), 0)
 
-        self.assertEqual(output.getvalue(), f'codex() {{ command {expected} "$@"; }}\n')
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[0], f"__codex_account_dir={expected.parent}")
+        self.assertIn('export PATH="$__codex_account_dir', lines[2])
+        self.assertEqual(lines[-1], f'codex() {{ command {expected} "$@"; }}')
+
+    def test_shim_targets_router_dir_wrapper(self) -> None:
+        self.assertEqual(
+            module.shim_wrapper_path(), SCRIPT.resolve(strict=False).with_name("codex")
+        )
 
     def test_plugin_sync_plans_union_of_installed_remote_plugins(self) -> None:
         response = {
@@ -462,6 +470,24 @@ class InstallShimTests(unittest.TestCase):
                 again = module.command_install_shim(config, type("N", (), {"check": True})())
                 self.assertEqual(again, 0)
                 self.assertTrue(module.shim_is_installed(target))
+
+    def test_install_shim_updates_stale_shim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wrapper, target, config = self._world(tmp)
+            target.unlink()
+            target.write_text(
+                f'#!/usr/bin/env bash\n{module.SHIM_MARKER}: old\nexec "{root}/old/codex" "$@"\n',
+                encoding="utf-8",
+            )
+            with (
+                patch.object(module, "shim_wrapper_path", return_value=wrapper),
+                patch.object(module, "shim_targets", return_value=[target]),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(module.command_install_shim(config, type("N", (), {"check": True})()), 1)
+                self.assertEqual(module.command_install_shim(config, type("N", (), {"check": False})()), 0)
+                self.assertTrue(module.shim_is_current(target))
+                self.assertFalse((target.parent / "codex.npm-original").exists())
 
     def test_install_shim_refuses_recursive_wrapper(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

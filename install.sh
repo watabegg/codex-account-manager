@@ -64,28 +64,43 @@ if ! python3 -c 'import sys, tomllib; raise SystemExit(sys.version_info < (3, 11
   exit 1
 fi
 
-if [[ -z "${codex_binary}" ]]; then
-  codex_binary="$(command -v codex || true)"
+if [[ "${install_prefix}" != /* ]]; then
+  install_prefix="${PWD}/${install_prefix}"
 fi
-if [[ -z "${codex_binary}" || ! -x "${codex_binary}" ]]; then
-  echo "install: Codex CLI本体を検出できません" >&2
-  echo "install: --codex-binary /path/to/codex を指定してください" >&2
-  exit 1
-fi
-
 bin_dir="${install_prefix}/bin"
-manager_target="${bin_dir}/codex-account"
-wrapper_target="${bin_dir}/codex"
-resume_target="${bin_dir}/codex_resume.py"
+router_dir="${install_prefix}/share/codex-account/bin"
+manager_link="${bin_dir}/codex-account"
+wrapper_target="${router_dir}/codex"
+legacy_resume="${bin_dir}/codex_resume.py"
 
-if [[ "${codex_binary}" == "${wrapper_target}" ]]; then
-  echo "install: 検出したcodexはインストール先のラッパーです" >&2
-  echo "install: --codex-binary でCodex CLI本体を明示してください" >&2
-  exit 1
+is_router_wrapper() {
+  # ラッパー本体と install-shim が置く shim のどちらも Codex 本体ではない。
+  [[ -f "$1" ]] && grep -qE 'codex wrapper: missing account manager|# codex-account shim' "$1" 2>/dev/null
+}
+
+# codex_binary は設定ファイルを新規作成するときだけ使う。
+if [[ ! -e "${config_path}" ]]; then
+  if [[ -z "${codex_binary}" ]]; then
+    while IFS= read -r candidate; do
+      if ! is_router_wrapper "${candidate}"; then
+        codex_binary="${candidate}"
+        break
+      fi
+    done < <(type -aP codex || true)
+  fi
+  if [[ -z "${codex_binary}" || ! -x "${codex_binary}" ]]; then
+    echo "install: Codex CLI本体を検出できません" >&2
+    echo "install: --codex-binary /path/to/codex を指定してください" >&2
+    exit 1
+  fi
+  if is_router_wrapper "${codex_binary}"; then
+    echo "install: --codex-binary にルーターのラッパーは指定できません" >&2
+    exit 1
+  fi
 fi
 
 config_dir="$(dirname -- "${config_path}")"
-mkdir -p "${bin_dir}"
+mkdir -p "${bin_dir}" "${router_dir}"
 if [[ ! -d "${config_dir}" ]]; then
   mkdir -p "${config_dir}"
   chmod 0700 "${config_dir}"
@@ -93,22 +108,43 @@ fi
 
 backup_dir="${install_prefix}/share/codex-account/backups"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-for target in "${manager_target}" "${wrapper_target}" "${resume_target}"; do
-  source_file="${repository_dir}/bin/$(basename -- "${target}")"
+backup() {
+  mkdir -p "${backup_dir}"
+  chmod 0700 "${backup_dir}"
+  cp -pP -- "$1" "${backup_dir}/$(basename -- "$1").${timestamp}"
+  echo "backup: $1"
+}
+
+# ルーター実体は ~/.local/bin の外に置く。~/.local/bin/codex は
+# Codex standalone版のアップデーターが自分のリンクで上書きするため。
+for name in codex-account codex codex_resume.py; do
+  source_file="${repository_dir}/bin/${name}"
+  target="${router_dir}/${name}"
   if [[ -L "${target}" ]] || { [[ -e "${target}" ]] && ! cmp -s "${source_file}" "${target}"; }; then
-    mkdir -p "${backup_dir}"
-    chmod 0700 "${backup_dir}"
-    cp -pP -- "${target}" "${backup_dir}/$(basename -- "${target}").${timestamp}"
-    echo "backup: ${target}"
+    backup "${target}"
   fi
-  if [[ -L "${target}" ]]; then
-    unlink -- "${target}"
-  fi
+  mode=0755
+  [[ "${name}" == *.py ]] && mode=0644
+  temporary="${router_dir}/.${name}.tmp-$$"
+  install -m "${mode}" "${source_file}" "${temporary}"
+  mv -f -- "${temporary}" "${target}"
 done
 
-install -m 0755 "${repository_dir}/bin/codex-account" "${manager_target}"
-install -m 0755 "${repository_dir}/bin/codex" "${wrapper_target}"
-install -m 0644 "${repository_dir}/bin/codex_resume.py" "${resume_target}"
+if [[ "$(readlink -- "${manager_link}" 2>/dev/null || true)" != "${router_dir}/codex-account" ]]; then
+  if [[ -e "${manager_link}" || -L "${manager_link}" ]]; then
+    backup "${manager_link}"
+  fi
+  ln -sfn -- "${router_dir}/codex-account" "${manager_link}.tmp-$$"
+  mv -fT -- "${manager_link}.tmp-$$" "${manager_link}"
+fi
+
+# 旧版が ~/.local/bin に置いた codex_resume.py は使われなくなるので片付ける。
+# ~/.local/bin/codex は触らない。旧ラッパーなら codex-account のリンク経由で
+# 引き続き動き、Codexのアップデーターに置き換えられても問題ない。
+if [[ -f "${legacy_resume}" && ! -L "${legacy_resume}" ]]; then
+  backup "${legacy_resume}"
+  rm -f -- "${legacy_resume}"
+fi
 
 if [[ ! -e "${config_path}" ]]; then
   python3 - "${repository_dir}/config/config.example.toml" "${config_path}" "${codex_binary}" <<'PY'
@@ -139,7 +175,7 @@ if [[ "${install_shell_hook}" == true ]]; then
   else
     shell_rc="${HOME}/.bashrc"
   fi
-  python3 - "${shell_rc}" "${manager_target}" <<'PY'
+  python3 - "${shell_rc}" "${manager_link}" <<'PY'
 import pathlib
 import shlex
 import sys
@@ -166,15 +202,16 @@ PY
 fi
 
 echo
-echo "installed: ${manager_target}"
+echo "installed: ${manager_link} -> ${router_dir}/codex-account"
 echo "wrapper:   ${wrapper_target}"
 echo "config:    ${config_path}"
 echo
 echo "次の確認コマンド:"
-echo "  ${manager_target} list"
-echo "  ${manager_target} add work --path \"${HOME}/src/work\""
-if [[ "${install_shell_hook}" == false ]]; then
+echo "  ${manager_link} list"
+echo "  ${manager_link} add work --path \"${HOME}/src/work\""
+if [[ "${install_shell_hook}" == false ]] \
+  && ! grep -qsF '# >>> codex-account-manager >>>' "${HOME}/.bashrc" "${HOME}/.zshrc"; then
   echo
-  echo "PATH上で別のcodexが優先される場合は、次をシェル設定へ追加してください:"
-  printf '  eval "$(%q shell-init)"\n' "${manager_target}"
+  echo "ラッパーをPATHの先頭に置くため、次をシェル設定へ追加してください:"
+  printf '  eval "$(%q shell-init)"\n' "${manager_link}"
 fi

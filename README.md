@@ -30,14 +30,20 @@ exec "$SHELL" -l
 
 既定では、次のファイルを作成します。
 
-- `~/.local/bin/codex-account`: 管理CLI
-- `~/.local/bin/codex`: Codexを管理CLIへ渡すラッパー
+- `~/.local/share/codex-account/bin/`: ルーター本体（`codex-account`、ラッパーの`codex`、`codex_resume.py`）
+- `~/.local/bin/codex-account`: 上記`codex-account`へのシンボリックリンク
 - `~/.config/codex-accounts/config.toml`: ユーザー固有設定（初回のみ）
 
+`~/.local/bin/codex`は変更しません。Codexのstandalone版はアップデートのたびに
+このパスを自身へのリンクで置き換えるため、ラッパーはその外に置き、PATHの先頭から呼びます。
+旧版が置いたラッパーが残っている場合も、そのまま動作します。
+
 `--shell-hook`は`~/.bashrc`または`~/.zshrc`へ短い管理ブロックを追加します。
-mise、asdf、npmなどがPATHの先頭を変更しても、ラッパーを確実に呼ぶためのものです。
-設定ファイルがすでにある場合、インストーラーは上書きしません。既存の同名実行ファイルを
-更新する場合は、`~/.local/share/codex-account/backups/`へ退避します。
+このブロックはルーターのディレクトリをPATHの先頭に入れ、`codex`関数を定義します。
+PATHはexportされるため、そのシェルから起動した非対話シェルやエージェントでもラッパーを通ります。
+mise、asdf、npmなどが後からPATHの先頭を変更しても、対話シェルでは関数でラッパーを呼びます。
+設定ファイルがすでにある場合、インストーラーは上書きせず、Codex本体の検出も行いません。
+既存の同名実行ファイルを更新する場合は、`~/.local/share/codex-account/backups/`へ退避します。
 
 Codex本体を自動検出できない場合や、複数のインストールがある場合は明示できます。
 
@@ -154,7 +160,7 @@ codex-account probe [NAME] --yes
 
 ## 非対話シェルでの切り替え（install-shim）
 
-`shell-init` の関数は対話シェルでしか効かない。`nohup bash -c "codex exec …"` や各種エージェントが起動する非対話シェルでは、PATH 上の `codex` が npm（mise 配下の node）の実体に直接解決され、アカウント切り替えを通らずに既定の `~/.codex` で動いてしまう。
+`shell-init` の関数は対話シェルでしか効かない。`nohup bash -c "codex exec …"` や各種エージェントが起動する非対話シェルでは、mise が PATH の先頭に node を入れていると `codex` が npm の実体に直接解決され、アカウント切り替えを通らずに既定の `~/.codex` で動いてしまう。
 
 ```sh
 codex-account install-shim          # npm の codex 実行ファイルを wrapper 経由の shim に置換
@@ -162,7 +168,7 @@ codex-account install-shim --check  # 置換済みかだけ確認（未置換な
 codex-account doctor                # shim の状態も表示する
 ```
 
-shim は `~/.local/bin/codex`（wrapper）を exec するだけで、wrapper は `codex_binary`（既定は `codex-raw` = node + codex.js 直叩き）で実体を起動するため再帰しない。`npm i -g @openai/codex` で更新すると symlink に戻るので、更新後に `install-shim` を再実行する。
+shim は `~/.local/share/codex-account/bin/codex`（wrapper）を exec するだけで、wrapper は `codex_binary`（既定は `codex-raw` = node + codex.js 直叩き）で実体を起動するため再帰しない。`npm i -g @openai/codex` で更新すると symlink に戻るので、更新後に `install-shim` を再実行する。
 
 ## セッションについて
 
