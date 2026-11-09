@@ -59,6 +59,34 @@ Codex本体を自動検出できない場合や、複数のインストールが
   --config "$HOME/.config/codex-accounts/config.toml"
 ```
 
+### 独自の codex 関数を利用している場合
+
+シェル設定で `GH_TOKEN` の受け渡しなどを行う独自の `codex` 関数を定義している場合は、関数を上書きしない設定と呼び出し先の更新が必要です。
+
+通常の `--shell-hook` や `shell-init` はシェル内で `codex` 関数を再定義するため、自作関数の独自処理が消去されます（通常モードの動作自体は変更していません）。自作関数を保持したままルーターの PATH のみを通す場合は、追加オプション `./install.sh --shell-hook=path-only` を使用します。このオプションは既存の管理ブロックを `eval "$(... shell-init --path-only)"` に更新し、PATH の export のみを行って関数や alias は変更しません。なお、自作関数そのものの書き換えは自動では行われません。
+
+自作関数の呼び出し先が旧パス（`~/.local/bin/codex`）のままでは、Codex の自動更新後にルーターが迂回されます。また、PATH-only モードは後から別ツールが PATH を並べ替えた場合や alias の参照先までは変更しません。そのため、自作関数内の呼び出し先は新しい配置先（`~/.local/share/codex-account/bin/codex`）へ手動で変更してください。絶対パスで呼び出す構成にすることで、PATH の順序に依存せずルーターを経由できます。
+
+手動で管理ブロックを記述する場合の API は `eval "$("$HOME/.local/bin/codex-account" shell-init --path-only)"` です（インストーラーの管理ブロックと重複して記述する必要はありません）。
+
+**移行手順例 (bash)**
+
+`./install.sh --shell-hook=path-only` を実行し、既存の `codex` 関数を次のように置き換えてから新しいシェルを開きます。
+
+```bash
+./install.sh --shell-hook=path-only
+```
+
+```bash
+codex() {
+  local token
+  token=$(env -u GH_TOKEN -u GITHUB_TOKEN gh auth token) || return
+  env -u GITHUB_TOKEN GH_TOKEN="$token" "$HOME/.local/share/codex-account/bin/codex" "$@"
+}
+```
+
+※ `--prefix` を変更した場合は、呼び出し先を `<prefix>/share/codex-account/bin/codex` に合わせて変更してください。
+
 ## 最初の設定
 
 初期設定には`default`アカウントだけがあり、通常の`~/.codex`を使います。

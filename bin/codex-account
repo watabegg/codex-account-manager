@@ -1260,7 +1260,7 @@ def command_probe(config: Config, namespace: argparse.Namespace) -> int:
     return completed.returncode
 
 
-def command_shell_init() -> int:
+def command_shell_init(*, path_only: bool = False) -> int:
     """bash/zshでcodexラッパーを確実に選ぶためのPATHと関数定義を出力する。
 
     PATHはexportするため、このシェルから起動した非対話シェルや
@@ -1272,7 +1272,8 @@ def command_shell_init() -> int:
     # 隣接した重複は1回の置換では区切りが重なって残るため、消えるまで繰り返す。
     print('PATH=":$PATH:"; while [ "${PATH#*:"$__codex_account_dir":}" != "$PATH" ]; do PATH="${PATH//:"$__codex_account_dir":/:}"; done; PATH="${PATH#:}"; PATH="${PATH%:}"')
     print('export PATH="$__codex_account_dir${PATH:+:$PATH}"; unset __codex_account_dir')
-    print(f'codex() {{ command {wrapper} "$@"; }}')
+    if not path_only:
+        print(f'codex() {{ command {wrapper} "$@"; }}')
     return 0
 
 
@@ -1346,9 +1347,14 @@ def build_parser() -> argparse.ArgumentParser:
     probe_parser.add_argument("account", nargs="?")
     probe_parser.add_argument("--yes", action="store_true")
 
-    subparsers.add_parser(
+    shell_init_parser = subparsers.add_parser(
         "shell-init",
         help="bash/zsh用のshell関数を出力（通常はevalと組み合わせて使用）",
+    )
+    shell_init_parser.add_argument(
+        "--path-only",
+        action="store_true",
+        help="PATHだけを設定し、既存のcodex関数やaliasを残す",
     )
 
     return parser
@@ -1358,7 +1364,7 @@ def main() -> int:
     try:
         namespace = build_parser().parse_args()
         if namespace.command == "shell-init":
-            return command_shell_init()
+            return command_shell_init(path_only=namespace.path_only)
         config = load_config()
         if namespace.command == "run":
             command_run(config, namespace)

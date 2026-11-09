@@ -288,6 +288,14 @@ class CodexAccountTests(unittest.TestCase):
             module.shim_wrapper_path(), SCRIPT.resolve(strict=False).with_name("codex")
         )
 
+    def test_shell_init_path_only_does_not_define_function(self) -> None:
+        namespace = module.build_parser().parse_args(["shell-init", "--path-only"])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(module.command_shell_init(path_only=namespace.path_only), 0)
+        self.assertIn('export PATH=', output.getvalue())
+        self.assertNotIn('codex()', output.getvalue())
+
     def test_plugin_sync_plans_union_of_installed_remote_plugins(self) -> None:
         response = {
             "marketplaces": [

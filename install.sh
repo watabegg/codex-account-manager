@@ -7,6 +7,7 @@ install_prefix="${PREFIX:-${HOME}/.local}"
 config_path="${CODEX_ACCOUNTS_CONFIG:-${HOME}/.config/codex-accounts/config.toml}"
 codex_binary="${CODEX_ACCOUNT_REAL_CODEX:-}"
 install_shell_hook=false
+shell_hook_path_only=false
 
 usage() {
   cat <<'EOF'
@@ -17,6 +18,7 @@ Options:
   --config FILE         設定ファイル（既定: ~/.config/codex-accounts/config.toml）
   --codex-binary FILE   Codex CLI本体のパス（通常は自動検出）
   --shell-hook          ~/.bashrc または ~/.zshrc にルーターを有効化する行を追加
+  --shell-hook=path-only 既存のcodex関数やaliasを残し、PATHだけを設定
   -h, --help            このヘルプを表示
 EOF
 }
@@ -40,6 +42,12 @@ while (($#)); do
       ;;
     --shell-hook)
       install_shell_hook=true
+      shell_hook_path_only=false
+      shift
+      ;;
+    --shell-hook=path-only)
+      install_shell_hook=true
+      shell_hook_path_only=true
       shift
       ;;
     -h|--help)
@@ -175,7 +183,7 @@ if [[ "${install_shell_hook}" == true ]]; then
   else
     shell_rc="${HOME}/.bashrc"
   fi
-  python3 - "${shell_rc}" "${manager_link}" <<'PY'
+  python3 - "${shell_rc}" "${manager_link}" "${shell_hook_path_only}" <<'PY'
 import pathlib
 import shlex
 import sys
@@ -184,7 +192,8 @@ rc_path = pathlib.Path(sys.argv[1])
 manager = shlex.quote(sys.argv[2])
 begin = "# >>> codex-account-manager >>>"
 end = "# <<< codex-account-manager <<<"
-block = f'{begin}\neval "$(%s shell-init)"\n{end}' % manager
+options = " --path-only" if sys.argv[3] == "true" else ""
+block = f'{begin}\neval "$({manager} shell-init{options})"\n{end}'
 current = rc_path.read_text(encoding="utf-8") if rc_path.exists() else ""
 start = current.find(begin)
 finish = current.find(end, start + len(begin)) if start >= 0 else -1

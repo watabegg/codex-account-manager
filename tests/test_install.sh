@@ -14,6 +14,9 @@ printf 'CODEX_ACCOUNT=%s\n' "${CODEX_ACCOUNT-}"
 printf 'CODEX_ACCOUNT_ACTIVE=%s\n' "${CODEX_ACCOUNT_ACTIVE-}"
 printf 'CODEX_COMMAND=%s\n' "$(command -v codex || true)"
 printf 'ARGS=%s\n' "$*"
+if [[ "${GH_TOKEN-}" == test-gh-token && ! -v GITHUB_TOKEN ]]; then
+  printf 'GITHUB_AUTH=preserved\n'
+fi
 EOF
 chmod 0755 "${fake_codex}"
 
@@ -85,6 +88,61 @@ dedup_path="$(
     ' _ "${install_prefix}/bin/codex-account"
 )"
 test "${dedup_path}" = "${router_dir}:/usr/bin:/bin"
+
+# 独自関数は新しいルーターを直接呼び、GitHub認証を渡す。
+# PATH-onlyへの切替・再インストール後も関数と子シェルのルーティングを維持する。
+custom_home="${test_root}/custom-home"
+custom_prefix="${custom_home}/.local"
+custom_config="${custom_home}/.config/codex-accounts/config.toml"
+mkdir -p "${custom_prefix}/bin"
+cat >"${custom_prefix}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf 'test-gh-token\n'
+EOF
+chmod 0755 "${custom_prefix}/bin/gh"
+cat >"${custom_home}/.bashrc" <<'EOF'
+codex() {
+  local token
+  local codex_wrapper="$HOME/.local/share/codex-account/bin/codex"
+  token="$(env -u GH_TOKEN -u GITHUB_TOKEN gh auth token)" || return
+  env -u GITHUB_TOKEN GH_TOKEN="$token" "$codex_wrapper" "$@"
+}
+EOF
+HOME="${custom_home}" SHELL=/bin/bash "${repository_dir}/install.sh" \
+  --prefix "${custom_prefix}" --config "${custom_config}" \
+  --codex-binary "${fake_codex}" --shell-hook >/dev/null
+for attempt in 1 2; do
+  HOME="${custom_home}" SHELL=/bin/bash "${repository_dir}/install.sh" \
+    --prefix "${custom_prefix}" --config "${custom_config}" \
+    --shell-hook=path-only >/dev/null
+done
+test "$(grep -cF '# >>> codex-account-manager >>>' "${custom_home}/.bashrc")" = 1
+grep -F 'shell-init --path-only' "${custom_home}/.bashrc" >/dev/null
+# アップデーターが従来のパスを本体へのリンクにしても迂回しない。
+ln -s "${fake_codex}" "${custom_prefix}/bin/codex"
+custom_output="$({
+  env -u CODEX_ACCOUNT -u GH_TOKEN HOME="${custom_home}" GITHUB_TOKEN=stale-test-token \
+    CODEX_ACCOUNTS_CONFIG="${custom_config}" PATH="${custom_prefix}/bin:/usr/bin:/bin" \
+    bash --noprofile --norc -ec '
+      source "$HOME/.bashrc"
+      before=$(declare -f codex)
+      eval "$("$HOME/.local/bin/codex-account" shell-init --path-only)"
+      test "$(declare -f codex)" = "$before"
+      codex --account=default --version
+    '
+} 2>/dev/null)"
+grep -F 'GITHUB_AUTH=preserved' <<<"${custom_output}" >/dev/null
+grep -F 'CODEX_ACCOUNT_ACTIVE=default' <<<"${custom_output}" >/dev/null
+grep -F 'ARGS=-c cli_auth_credentials_store="file" --version' <<<"${custom_output}" >/dev/null
+custom_child_output="$({
+  env -u CODEX_ACCOUNT HOME="${custom_home}" CODEX_ACCOUNTS_CONFIG="${custom_config}" \
+    PATH="${custom_prefix}/bin:/usr/bin:/bin" bash --noprofile --norc -ec '
+      source "$HOME/.bashrc"
+      bash --noprofile --norc -c "codex --version"
+    '
+} 2>/dev/null)"
+grep -F 'CODEX_ACCOUNT_ACTIVE=default' <<<"${custom_child_output}" >/dev/null
+grep -F "CODEX_COMMAND=${custom_prefix}/share/codex-account/bin/codex" <<<"${custom_child_output}" >/dev/null
 
 # 相対 --prefix でも絶対パスのリンクになる。
 (cd "${test_root}" && HOME="${test_home}" "${repository_dir}/install.sh" \
