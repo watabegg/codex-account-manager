@@ -125,7 +125,7 @@ backup() {
 
 # ルーター実体は ~/.local/bin の外に置く。~/.local/bin/codex は
 # Codex standalone版のアップデーターが自分のリンクで上書きするため。
-for name in codex-account codex codex_resume.py; do
+for name in resume_picker.py codex_resume.py codex-account codex; do
   source_file="${repository_dir}/bin/${name}"
   target="${router_dir}/${name}"
   if [[ -L "${target}" ]] || { [[ -e "${target}" ]] && ! cmp -s "${source_file}" "${target}"; }; then

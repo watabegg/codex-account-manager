@@ -9,16 +9,15 @@ account plus arguments for the caller to launch.
 from __future__ import annotations
 
 import os
-import shutil
 import sqlite3
-import subprocess
 import time
-import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from resume_picker import ResumeCancelled, ResumeError, pick_session
 
 
 DATABASE_NAME = "state_5.sqlite"
@@ -26,14 +25,6 @@ TABLE_NAME = "threads"
 BUSY_TIMEOUT_SECONDS = 0.2
 QUERY_TIMEOUT_SECONDS = 1.0
 TITLE_SQL_LIMIT = 160
-
-
-class ResumeError(ValueError):
-    """A resume request could not be safely routed."""
-
-
-class ResumeCancelled(Exception):
-    """The user cancelled the interactive session picker."""
 
 
 @dataclass(frozen=True)
@@ -570,86 +561,6 @@ def _is_spawned_source(source: str | None) -> bool:
     return "subagent" in normalized or "sub-agent" in normalized or "spawn" in normalized
 
 
-def _sanitize_display(value: str, limit: int = 240) -> str:
-    safe = "".join(" " if unicodedata.category(char) in {"Cc", "Cf"} else char for char in value)
-    return " ".join(safe.split())[:limit]
-
-
-def _display_date(updated_at_ms: int) -> str:
-    if updated_at_ms <= 0:
-        return "unknown date"
-    try:
-        return datetime.fromtimestamp(updated_at_ms / 1000).astimezone().strftime("%Y-%m-%d %H:%M")
-    except (OverflowError, OSError, ValueError):
-        return "unknown date"
-
-
-def _tty_available() -> bool:
-    try:
-        descriptor = os.open("/dev/tty", os.O_RDWR)
-    except OSError:
-        return False
-    os.close(descriptor)
-    return True
-
-
-def _pick_session(sessions: list[Session]) -> Session:
-    executable = shutil.which("fzf")
-    if executable is None:
-        raise ResumeError("fzf is required for interactive codex resume; use a UUID or --last")
-    if not _tty_available():
-        raise ResumeError("interactive resume needs a terminal; use a UUID or --last")
-
-    rows: list[str] = []
-    for index, session in enumerate(sessions):
-        label = _sanitize_display(session.display_name, 160)
-        row = "\t".join(
-            (
-                str(index),
-                _sanitize_display(session.account, 64),
-                _display_date(session.updated_at_ms),
-                label,
-                _sanitize_display(session.cwd, 240),
-                _sanitize_display(session.id, 80),
-            )
-        )
-        rows.append(row)
-
-    environment = os.environ.copy()
-    # Do not let inherited options, command sources, or output bindings alter
-    # the picker protocol or execute a callback from user configuration.
-    environment["FZF_DEFAULT_OPTS"] = ""
-    environment["FZF_DEFAULT_OPTS_FILE"] = ""
-    environment["FZF_DEFAULT_COMMAND"] = ""
-    try:
-        result = subprocess.run(
-            [executable, "--no-sort", "--delimiter=\t", "--with-nth=2.."],
-            input="\n".join(rows) + "\n",
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=environment,
-            check=False,
-        )
-    except OSError as exc:
-        raise ResumeError(f"could not start fzf: {exc}") from exc
-
-    if result.returncode in {1, 130}:
-        raise ResumeCancelled()
-    if result.returncode != 0:
-        raise ResumeError(f"fzf failed with exit status {result.returncode}")
-    selected = result.stdout.splitlines()
-    if len(selected) != 1:
-        raise ResumeError("fzf returned an invalid selection")
-    try:
-        row_index = int(selected[0].split("\t", 1)[0])
-    except (ValueError, IndexError) as exc:
-        raise ResumeError("fzf returned an invalid selection") from exc
-    if not 0 <= row_index < len(sessions):
-        raise ResumeError("fzf returned an unknown selection")
-    return sessions[row_index]
-
-
 def _replace_selector(args: list[str], options: _ResumeOptions, session_id: str) -> list[str]:
     forwarded = list(args)
     if options.selector_index is not None:
@@ -731,7 +642,7 @@ def route_resume(
         )
         if not candidates:
             raise ResumeError("no resumable sessions were found in the selected scope")
-        selected = _pick_session(candidates)
+        selected = pick_session(candidates, hint="use a UUID or --last")
         _require_rollout(selected)
 
     # Validate that the selected account still exists in the caller's map.

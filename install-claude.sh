@@ -52,7 +52,7 @@ def backup_existing(path):
 
 router.mkdir(parents=True, exist_ok=True)
 manager.parent.mkdir(parents=True, exist_ok=True)
-for name in ("claude-account", "claude"):
+for name in ("resume_picker.py", "claude_resume.py", "claude-account", "claude"):
     target = router / name
     source = repository / "bin" / name
     if target.is_symlink() or (target.exists() and target.read_bytes() != source.read_bytes()):
@@ -60,7 +60,7 @@ for name in ("claude-account", "claude"):
     descriptor, temporary_name = tempfile.mkstemp(dir=router, prefix=f".{name}.")
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(source.read_bytes())
-    Path(temporary_name).chmod(0o755)
+    Path(temporary_name).chmod(0o644 if name.endswith(".py") else 0o755)
     os.replace(temporary_name, target)
 if not manager.is_symlink() or manager.resolve() != (router / "claude-account").resolve():
     backup_existing(manager)

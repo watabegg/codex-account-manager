@@ -305,7 +305,23 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(statuses, ensure_ascii=False, indent=2))
         return result
     if args.command == "run":
+        from claude_resume import route_resume
+        from resume_picker import ResumeCancelled, ResumeError
+
         forwarded = args.args[1:] if args.args[:1] == ["--"] else args.args
+        pinned = name or os.environ.get("CLAUDE_ACCOUNT")
+        homes = {account.name: account.home} if pinned else {
+            item.name: item.home for item in config.accounts.values()
+        }
+        try:
+            resumed = route_resume(forwarded, homes, Path.cwd().resolve())
+        except (ResumeCancelled, KeyboardInterrupt):
+            return 130
+        except ResumeError as exc:
+            raise ConfigError(str(exc)) from exc
+        if resumed:
+            owner, forwarded = resumed
+            account = config.accounts[owner]
     elif args.command == "login":
         forwarded = ["auth", "login", "--claudeai"]
         if args.email:
