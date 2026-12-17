@@ -340,7 +340,7 @@ class ResumeEngineTests(unittest.TestCase):
             "FZF_DEFAULT_COMMAND": "touch /tmp/evil",
             "CAPTURE": str(capture),
         }
-        with patch.dict(os.environ, environment), patch.object(resume, "_tty_available", return_value=True):
+        with patch.dict(os.environ, environment), patch("resume_picker._tty_available", return_value=True):
             routed = self.route(["resume"])
 
         self.assertEqual(routed, ("personal", ["resume", CURRENT_ID]))

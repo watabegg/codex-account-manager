@@ -32,6 +32,7 @@ exec "$SHELL" -l
 
 - `~/.local/bin/codex-account`: 管理CLI
 - `~/.local/bin/codex`: Codexを管理CLIへ渡すラッパー
+- `~/.local/bin/codex_resume.py`、`~/.local/bin/resume_picker.py`: 会話を検索して選択するモジュール
 - `~/.config/codex-accounts/config.toml`: ユーザー固有設定（初回のみ）
 
 `--shell-hook`は`~/.bashrc`または`~/.zshrc`へ短い管理ブロックを追加します。
@@ -224,10 +225,23 @@ DBの読み取り失敗や同名・同IDの曖昧さはエラーにし、別の�
 外部認証情報で上書きされている場合、アカウント間の完全な隔離は保証されません。
 現在アクティブな認証情報は公式の `auth status` に委譲する `status` サブコマンドで確認できます。
 
+### Claude Code の会話を再開する
+
+`claude --resume`（`-r`）は、現在のディレクトリで始めた会話を全アカウントから集め、更新順に `fzf` で表示します。
+選ぶと、その会話を保存したアカウントで Claude Code が起動します。
+
+- `claude --resume --all` で全ディレクトリの会話を表示します。
+- `claude --resume <IDまたは名前>` は全ディレクトリから完全一致で検索します。名前が一致しない場合は、対話時にその文字列で一覧を絞り込みます。
+- `claude --continue`（`-c`）は現在のディレクトリで最後に更新された会話を開きます。
+- `claude --account work --resume` や `CLAUDE_ACCOUNT=work claude -c` で検索先を限定できます。
+
+一覧と名前の検索には、各アカウントの `projects` 配下にある JSONL の先頭と末尾を最大 64 KiB ずつ読みます。
+同名の会話が複数ある場合は ID を、同じ ID が複数のアカウントにある場合は `--account` を指定してください。
+
 ## 開発
 
 ```bash
 make test
 ```
 
-テストは一時HOMEと偽のCodex CLIを使い、実際の認証情報やモデル呼び出しには触れません。
+テストは一時HOMEと偽のCodex CLIとClaude Codeを使い、実際の認証情報やモデル呼び出しには触れません。

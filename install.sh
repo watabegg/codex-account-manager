@@ -77,6 +77,7 @@ bin_dir="${install_prefix}/bin"
 manager_target="${bin_dir}/codex-account"
 wrapper_target="${bin_dir}/codex"
 resume_target="${bin_dir}/codex_resume.py"
+picker_target="${bin_dir}/resume_picker.py"
 
 if [[ "${codex_binary}" == "${wrapper_target}" ]]; then
   echo "install: 検出したcodexはインストール先のラッパーです" >&2
@@ -93,7 +94,7 @@ fi
 
 backup_dir="${install_prefix}/share/codex-account/backups"
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-for target in "${manager_target}" "${wrapper_target}" "${resume_target}"; do
+for target in "${manager_target}" "${wrapper_target}" "${resume_target}" "${picker_target}"; do
   source_file="${repository_dir}/bin/$(basename -- "${target}")"
   if [[ -L "${target}" ]] || { [[ -e "${target}" ]] && ! cmp -s "${source_file}" "${target}"; }; then
     mkdir -p "${backup_dir}"
@@ -108,6 +109,7 @@ done
 
 install -m 0755 "${repository_dir}/bin/codex-account" "${manager_target}"
 install -m 0755 "${repository_dir}/bin/codex" "${wrapper_target}"
+install -m 0644 "${repository_dir}/bin/resume_picker.py" "${picker_target}"
 install -m 0644 "${repository_dir}/bin/codex_resume.py" "${resume_target}"
 
 if [[ ! -e "${config_path}" ]]; then

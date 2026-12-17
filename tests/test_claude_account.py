@@ -2,14 +2,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPOSITORY / "bin"))
+import claude_resume  # noqa: E402
+
+SID = "11111111-1111-4111-8111-111111111111"
+OTHER = "22222222-2222-4222-8222-222222222222"
 AUTH_VARS = (
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
@@ -50,7 +58,8 @@ class ClaudeAccountIntegrationTests(unittest.TestCase):
         self.native.symlink_to(self.binary)
         self.env = {k: v for k, v in os.environ.items() if k not in (
             *AUTH_VARS, "CLAUDE_ACCOUNT", "CLAUDE_ACCOUNT_ACTIVE",
-            "CLAUDE_CONFIG_DIR", "CLAUDE_ACCOUNT_REAL_CLAUDE", "CLAUDE_ACCOUNTS_CONFIG",
+            "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PROJECT_DIR_NAME",
+            "CLAUDE_ACCOUNT_REAL_CLAUDE", "CLAUDE_ACCOUNTS_CONFIG",
         )}
         self.env.update(HOME=str(self.home), SHELL="/bin/bash", CLAUDE_ACCOUNTS_CONFIG=str(self.config))
         self.install()
@@ -73,6 +82,82 @@ class ClaudeAccountIntegrationTests(unittest.TestCase):
 
     def run_claude(self, *args, **kwargs):
         return json.loads(self.invoke([str(self.wrapper), *args], **kwargs).stdout)
+
+    def session(self, home, sid=SID, *, cwd=None, title="", updated=1000):
+        directory = str(cwd or self.home)
+        project = home / "projects" / re.sub("[^a-zA-Z0-9]", "-", directory)
+        project.mkdir(parents=True, exist_ok=True)
+        transcript = project / (sid + ".jsonl")
+        user = {"type": "user", "sessionId": sid, "cwd": directory,
+                "message": {"content": [{"type": "text", "text": "first prompt"}]}}
+        transcript.write_text(json.dumps(user) + "\n" + json.dumps(
+            {"type": "custom-title", "sessionId": sid, "customTitle": title}) + "\n")
+        os.utime(transcript, (updated, updated))
+        return transcript
+
+    def test_resume_id_and_title_choose_owner_and_preserve_prompt(self):
+        self.manage("add", "work")
+        work = self.home / ".claude-work"
+        transcript = self.session(work, cwd=self.home / "elsewhere", title="old")
+        with transcript.open("a") as stream:
+            stream.write("x" * 200000 + '\n{"type":"custom-title","customTitle":"new title"}\n{"partial"')
+        before = transcript.read_bytes()
+        for flags in (["-r", SID], ["--resume=" + SID], ["--resume", "new title"]):
+            result = self.run_claude("--model", "sonnet", *flags, "--fork-session", "-p", "go on")
+            self.assertEqual(result["active"], "work")
+            self.assertEqual(result["config_dir"], str(work))
+            self.assertEqual(result["args"], ["--model", "sonnet", "--resume", SID,
+                                              "--fork-session", "-p", "go on"])
+        self.assertEqual(transcript.read_bytes(), before)
+        self.assertFalse((self.home / ".claude/projects").exists())
+
+    def test_continue_uses_latest_local_session_unless_pinned(self):
+        self.manage("add", "work", "--path", str(self.home))
+        self.session(self.home / ".claude-work", OTHER)
+        self.session(self.home / ".claude", updated=2000)
+        self.session(self.home / ".claude-work", cwd=self.home / "other", updated=3000)
+        result = self.run_claude("-c", "-p", "go on")
+        self.assertEqual(result["active"], "default")
+        self.assertIsNone(result["config_dir"])
+        self.assertEqual(result["args"], ["--resume", SID, "-p", "go on"])
+        result = self.run_claude("--continue", extra_env={"CLAUDE_ACCOUNT": "work"})
+        self.assertEqual(result["args"], ["--resume", OTHER])
+
+    def test_resume_rejects_ambiguous_and_missing_sessions(self):
+        self.manage("add", "work")
+        self.session(self.home / ".claude", title="same")
+        self.session(self.home / ".claude-work", title="same")
+        for selector in (SID, "same", OTHER):
+            result = self.invoke([str(self.wrapper), "--resume", selector], expected=1)
+            self.assertEqual(result.stdout, "")
+        result = self.run_claude("--account=work", "-r", SID, extra_env={"CLAUDE_ACCOUNT": "default"})
+        self.assertEqual(result["active"], "work")
+        self.session(self.home / ".claude-work", OTHER)
+        self.invoke([str(self.wrapper), "-r", OTHER], extra_env={"CLAUDE_ACCOUNT": "default"}, expected=1)
+
+    def test_picker_scopes_query_and_ignores_nested_sessions(self):
+        homes = {"default": self.home / ".claude", "work": self.home / ".claude-work"}
+        transcript = self.session(homes["default"])
+        nested = transcript.parent / SID / "subagents"
+        nested.mkdir(parents=True)
+        (nested / (OTHER + ".jsonl")).write_bytes(transcript.read_bytes())
+        self.session(homes["work"], OTHER, cwd=self.home / "other", updated=2000)
+        with patch.dict(os.environ, CLAUDE_CODE_PROJECT_DIR_NAME=""), patch.object(
+            claude_resume, "pick_session", side_effect=lambda rows, **kwargs: rows[0],
+        ) as picker:
+            route = claude_resume.route_resume(["--resume", "first"], homes, self.home)
+            self.assertEqual(route, ("default", ["--resume", SID]))
+            self.assertEqual(picker.call_args.kwargs["query"], "first")
+            self.assertEqual([s.display_name for s in picker.call_args.args[0]], ["first prompt"])
+            route = claude_resume.route_resume(["-r", "--all", "--", "--all"], homes, self.home)
+            self.assertEqual(route, ("work", ["--resume", OTHER, "--", "--all"]))
+            self.assertEqual([s.account for s in picker.call_args.args[0]], ["work", "default"])
+
+    def test_resume_does_not_intercept_literals_help_or_remote_sessions(self):
+        for args in (["--", "-c"], ["-p", "literal --resume"], ["--system-prompt", "--resume"],
+                     ["--resume", "--help"], ["mcp", "add", "tool", "bash", "-c", "run"],
+                     ["-r", "session_remote"]):
+            self.assertEqual(self.run_claude(*args)["args"], args)
 
     def test_default_preserves_native_config_location(self):
         marker = self.home / ".claude.json"
